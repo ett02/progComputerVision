@@ -1,0 +1,94 @@
+# Progetto: Multi-Person 2D Pose Estimation (Top-Down 2-Stage: YOLO26 + ViTPose)
+
+Agisci come un Senior Computer Vision Engineer. Devi progettare, implementare, addestrare e validare una pipeline completa di Multi-Person 2D Pose Estimation in PyTorch per un progetto universitario.
+Ho incluso nella cartella del progetto anche il file `tracciaprogetto2026.pdf` come riferimento ufficiale della traccia: consultalo per verificare formule, esempi visivi e requisiti di consegna.
+
+---
+
+## 1. Ambiente Hardware e Vincoli Software
+- **Hardware:** NVIDIA RTX 5070 Ti (12 GB VRAM, architettura Blackwell `sm_120`), Intel Core Ultra 9, 32 GB RAM.
+- **Stack obbligatorio:** PyTorch con CUDA 12.8+ (compatibile con Blackwell `sm_120`), `ultralytics` (per YOLO26), `timm` e/o `transformers`, `albumentations`, `opencv-python`, `scikit-learn`, `pandas`, `matplotlib`, `tqdm`.
+- **DIVIETO:** NON usare `mmpose` o `mmcv` (causano errori di compilazione CUDA su RTX serie 50 e rendono il codice opaco). Lo Stadio 2 deve essere scritto in **PyTorch puro**, pulito, modulare e facilmente spiegabile all'orale.
+- **Ottimizzazione GPU:** usa sempre `torch.amp.autocast('cuda', dtype=torch.bfloat16)` per il training e l'inferenza dello Stadio 2 (nativo su Blackwell, stabile sulle heatmap gaussiane), `pin_memory=True` e `num_workers=6..8`.
+
+---
+
+## 2. Dataset, Percorsi e Vincoli Critici (NON VIOLARE)
+- **Percorso dati:** `data` (contiene `train.pkl`, `test.pkl` e le immagini).
+- **Matricola per file di output:** `281116_280867` (il file finale dovrà chiamarsi `281116_280867.json`).
+- **Struttura dati:** sottocampione del dataset MPII estratto da video YouTube (10.538 immagini di train, 4.464 di test). Ogni riga dei `.pkl` corrisponde a una singola persona in un'immagine (più righe per immagine se ci sono più persone).
+- **Regola di integrità:** `test.pkl` e le relative immagini NON devono mai essere usati per training, tuning o data augmentation. NON scaricare dati esterni da MPII (rischio leakage con il test set).
+- **Split di Validation:** crea un validation set (es. 85% train / 15% val) usando **obbligatoriamente uno split raggruppato per `vidx`** (`GroupShuffleSplit` o `GroupKFold`), così che nessun frame dello stesso video compaia sia in train sia in validation.
+- **Coordinate 1-based vs 0-based (CRITICO):**
+  - Le coordinate dei **keypoint** nei `.pkl` provengono da Matlab (**1-based**): vanno convertite in **0-based** (sottraendo `1.0`) prima del training e della valutazione.
+  - Le coordinate dei **bounding box** sono già **0-based**: NON sottrarre 1.
+  - Tutte le predizioni finali (bbox e keypoints) in `281116_280867.json` devono essere **0-based** e riferite alle coordinate dell'immagine originale.
+- **Flag di visibilità dei keypoint:**
+  - `1` = annotato e visibile
+  - `0` = annotato ma non visibile (occluso)
+  - `-1` = non annotato (valori `NaN`) -> deve avere peso `0` nella loss e non va valutato.
+  - Verifica sperimentalmente in validation il peso migliore per `vis == 0` (es. `1.0` vs `0.5`).
+- **Ordine dei 16 keypoint MPII (NON ALTERARE MAI):**
+  `0: Right ankle, 1: Right knee, 2: Right hip, 3: Left hip, 4: Left knee, 5: Left ankle, 6: Pelvis, 7: Thorax, 8: Upper neck, 9: Head top, 10: Right wrist, 11: Right elbow, 12: Right shoulder, 13: Left shoulder, 14: Left elbow, 15: Left wrist`
+- **Coppie di simmetria per Flip Augmentation e TTA:**
+  `FLIP_PAIRS = [(0, 5), (1, 4), (2, 3), (10, 15), (11, 14), (12, 13)]`
+- **Connessioni scheletro per visualizzazione:**
+  `SKELETON = [(0,1), (1,2), (2,6), (6,3), (3,4), (4,5), (6,7), (7,8), (8,9), (7,12), (12,11), (11,10), (7,13), (13,14), (14,15)]`
+
+---
+
+## 3. Protocollo di Valutazione e Obiettivi
+Implementa in un modulo dedicato (`src/metrics.py`) le due metriche ufficiali sul validation set:
+1. **Fase 1 (Sbarramento):** `Recall@0.5` sui bounding box (`IoU >= 0.5`). Soglia minima: `0.80`. **Obiettivo nostro: `> 0.92`**.
+2. **Fase 2 (Punteggio):** `PCKh@0.1` (soglia di errore `< 0.1 * d_head`, dove `d_head` è la diagonale del bounding box della testa fornito nel `.pkl` — verifica il fattore standard MPII `0.6` se applicato o la diagonale diretta dai dati/traccia). Baseline-1: `0.34`, Baseline-2 (fascia bonus): `0.38`. **Obiettivo nostro: massimizzare il più possibile oltre `0.45+`**.
+
+---
+
+## 4. Architettura Richiesta: Top-Down 2-Stage
+
+### Stadio 1: Person Detector (`YOLO26`)
+- Usa `YOLO26` (`yolo26m.pt` o `yolo26l.pt` via `ultralytics`) per la sola classe `person`.
+- **Accortezza NMS:** NON disattivare l'NMS (`nms=False` / testa one-to-one riduce la Recall in scene affollate). Mantieni la testa classica con NMS.
+- Valuta prima `YOLO26` pre-addestrato su COCO sul nostro validation set; poi esegui un fine-tuning leggero sui bbox `person` del nostro train set per adattarlo allo stile di annotazione MPII e confronta le due `Recall@0.5`.
+- Ottimizza la soglia di confidenza (es. `0.10 - 0.20`) e l'IoU NMS sul validation set per massimizzare `Recall@0.5` senza esplodere in falsi positivi inutili.
+
+### Ponte Stadio 1 -> Stadio 2: Ritaglio Affine e Riproiezione Inversa
+- Implementa `get_affine_transform` e `warpAffine` (OpenCV) usando centro e scala del bounding box espanso del **20%–25%**, preservando l'aspect ratio del crop di input (es. `256x192` o `384x288`) con padding automatico se il box esce dai bordi.
+- In inferenza, ricostruisci sempre le coordinate `(x, y)` sull'immagine originale applicando la trasformazione affine inversa `cv2.invertAffineTransform(M)`.
+- **Sanity Check obbligatorio:** scrivi un test automatico che applica la trasformazione ai keypoint GT, genera le heatmap, estrae i picchi e li riproietta sull'immagine originale verificando che l'errore medio di ricostruzione sia prossimo a 0 pixel.
+
+### Stadio 2: Pose Estimator (`ViTPose-Base`)
+- Implementa **ViTPose-Base** in PyTorch puro:
+  - Backbone: `ViT-B/16` pre-addestrato (preferibilmente pesi pre-addestrati per pose/MAE tramite `timm` o Hugging Face, adattando il layer finale a **16 canali** per MPII).
+  - Decoder: Simple Decoder classico di ViTPose (2 strati `ConvTranspose2d` + BatchNorm + ReLU + `Conv2d` 1x1 finale) che produce 16 heatmap 2D (es. `64x48` per input `256x192`, o `96x72` per input `384x288`).
+- **Precisione sub-pixel per `PCKh@0.1`:**
+  - Implementa il decoding **DARK (Distribution-Aware Coordinate Representation)** (o UDP + raffinamento quadratico/Taylor) al posto del semplice `argmax`, perché a soglia `0.1` anche 1-2 pixel di quantizzazione pesano molto.
+- **Test-Time Augmentation (TTA):**
+  - Implementa il **Flip-Test** in inferenza: passa sia il crop originale sia il crop flippato orizzontalmente, riflippa le heatmap, scambia i canali usando `FLIP_PAIRS` e fai la media prima del decoding DARK.
+- **Loss (confronto sperimentale per la presentazione):**
+  - Implementa sia **JointsMSELoss** standard (mascherata sulla visibilità) sia **JointsOHKMMSELoss** (Online Hard Keypoints Mining, es. `topk=8` keypoint più difficili per persona) o una MSE pesata per articolazione.
+  - Salva i log e le metriche di entrambi gli esperimenti per mostrarli nel confronto in presentazione.
+- **Data Augmentation (solo sul training set):**
+  - Random rotation (`±35°`), random scale (`±30%`), horizontal flip (50% con swap `FLIP_PAIRS`), Half-Body Augmentation (per gestire i frequenti mezzo-busto di MPII), Color Jitter leggero e Random Erasing / Cutout per simulare occlusioni.
+- **Training setup:** AdamW (`lr` ~ `5e-4` con layer-wise decay o lr più basso per la backbone rispetto al decoder), Cosine Annealing con warmup, gradient clipping, checkpointing automatico del miglior `PCKh@0.1` su validation.
+
+---
+
+## 5. Formato Output e Deliverable Richiesti
+- **Struttura cartelle pulita:**
+  - `src/` (moduli Python: `dataset.py`, `transforms.py`, `models.py`, `losses.py`, `decoding.py`, `metrics.py`, `detector.py`, `pipeline.py`)
+  - `notebooks/` (`01_eda_and_sanity_check.ipynb`, `02_train_pipeline.ipynb`, `03_test_and_export.ipynb`)
+  - `checkpoints/` (pesi salvati dei modelli migliori)
+  - `outputs/` (`281116_280867.json`, grafici di training, esempi qualitativi corretti ed errati per la presentazione)
+- **Schema esatto di `281116_280867.json`:**
+  ```json
+  {
+    "018340451.jpg": {
+      "0": {
+        "bbox": [x1, y1, x2, y2],
+        "scores": 0.9989,
+        "keypoints": [[x0, y0], [x1, y1], ..., [x15, y15]]
+      },
+      "1": { ... }
+    }
+  }
