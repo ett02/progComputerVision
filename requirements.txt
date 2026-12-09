@@ -1,0 +1,25 @@
+# Dipendenze per la macchina di training (RTX 5070 Ti, Blackwell sm_120, CUDA 12.8)
+# Passo 1 — installa PyTorch CUDA 12.8:
+#   uv venv .venv --python 3.12
+#   uv pip install --python .venv/bin/python torch torchvision --index-url https://download.pytorch.org/whl/cu128
+# Passo 2 — installa il resto (torch/torchvision sono esclusi qui sotto per non sovrascrivere cu128):
+#   uv pip install --python .venv/bin/python -r requirements.txt
+ultralytics>=8.4
+timm>=1.0
+transformers>=4.50
+safetensors
+huggingface_hub
+albumentations>=2.0
+opencv-python
+scikit-learn
+pandas>=2.2
+pyarrow
+numpy>=2
+matplotlib
+tqdm
+pyyaml
+pytest
+ipykernel
+jupyter
+nbformat
+nbconvert

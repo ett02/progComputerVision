@@ -1,0 +1,45 @@
+# ViTPose-B 256x192, init COCO-pose, JointsMSELoss (baseline P1)
+name: p1_b256_mse_coco
+seed: 42
+model:
+  input_size: [256, 192]      # (H, W)
+  heatmap_size: [64, 48]      # (H, W)
+  init: coco                  # coco | mae | scratch
+  hf_repo: usyd-community/vitpose-base
+  drop_path: 0.3
+  patch_padding: 2
+  grad_checkpointing: false
+data:
+  split_file: data/splits/split_seed42.json
+  bbox_padding: 1.25
+  sigma: 2.0
+  vis0_weight: 1.0            # peso dei keypoint annotati ma occlusi (vis == 0)
+  aug:
+    scale_factor: 0.30
+    rot_factor: 35.0
+    rot_prob: 0.6
+    flip_prob: 0.5
+    half_body_prob: 0.3
+    half_body_min_joints: 8
+    color_jitter_prob: 0.5
+    erasing_prob: 0.3
+loss:
+  name: mse                   # mse | ohkm | mse+ohkm
+  topk: 8
+train:
+  epochs: 60
+  batch_size: 64
+  lr: 5.0e-4
+  weight_decay: 0.1
+  layer_decay: 0.75
+  warmup_iters: 500
+  min_lr_ratio: 0.01
+  grad_clip: 1.0
+  num_workers: 8
+  eval_every: 2
+  amp: bf16
+eval:
+  flip_test: true
+  decode: dark
+  blur_kernel: 11
+  head_factor: 0.6            # metrica usata per scegliere il checkpoint migliore

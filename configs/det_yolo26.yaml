@@ -1,0 +1,27 @@
+# Stadio 1: configurazione YOLO26 (zero-shot, fine-tuning, sweep conf/iou)
+split_file: data/splits/split_seed42.json
+yolo_data_dir: data/yolo_mpii
+
+zeroshot:
+  weights: ["yolo26m.pt", "yolo26l.pt"]
+  imgsz: 960
+  use_nms: true               # CRITICO: mantiene la testa one-to-many + NMS classica
+  conf: 0.15
+  iou: 0.70
+
+finetune:
+  weights: yolo26m.pt
+  epochs: 25
+  imgsz: 960
+  batch: 16
+  lr0: 1.0e-3
+  freeze: 10
+  workers: 6
+  use_pseudo_labels: true     # integra persone non annotate nel SOLO train con COCO conf>=0.65
+  pseudo_conf: 0.65
+  pseudo_iou_max: 0.30
+
+sweep:
+  conf_grid: [0.05, 0.10, 0.15, 0.20, 0.25, 0.30]
+  iou_grid: [0.55, 0.65, 0.75]
+  batch_size: 16

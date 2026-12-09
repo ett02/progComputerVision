@@ -1,1 +1,12 @@
 data/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+runs/
+checkpoints/*.pt
+outputs/experiments/
+outputs/val_e2e_preds.json
+*.pt
+*.pth

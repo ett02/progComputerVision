@@ -1,0 +1,45 @@
+# ViTPose-B alta risoluzione 384x288 (heatmap 96x72) per spingere PCKh@0.1 (P4)
+name: p4_b384_mse_coco
+seed: 42
+model:
+  input_size: [384, 288]
+  heatmap_size: [96, 72]
+  init: coco
+  hf_repo: usyd-community/vitpose-base
+  drop_path: 0.3
+  patch_padding: 2
+  grad_checkpointing: true    # riduce la VRAM su RTX 5070 Ti 12GB
+data:
+  split_file: data/splits/split_seed42.json
+  bbox_padding: 1.25
+  sigma: 3.0                  # scalato proporzionalmente a 96x72
+  vis0_weight: 1.0
+  aug:
+    scale_factor: 0.30
+    rot_factor: 35.0
+    rot_prob: 0.6
+    flip_prob: 0.5
+    half_body_prob: 0.3
+    half_body_min_joints: 8
+    color_jitter_prob: 0.5
+    erasing_prob: 0.3
+loss:
+  name: mse
+  topk: 8
+train:
+  epochs: 50
+  batch_size: 32
+  lr: 3.0e-4
+  weight_decay: 0.1
+  layer_decay: 0.75
+  warmup_iters: 500
+  min_lr_ratio: 0.01
+  grad_clip: 1.0
+  num_workers: 8
+  eval_every: 2
+  amp: bf16
+eval:
+  flip_test: true
+  decode: dark
+  blur_kernel: 11
+  head_factor: 0.6
