@@ -1,0 +1,15 @@
+# SETUP (solo la prima volta)
+sudo pacman -S uv
+uv venv .venv --python 3.12
+uv pip install --python .venv/bin/python torch torchvision --index-url https://download.pytorch.org/whl/cu128
+uv pip install --python .venv/bin/python -r requirements.txt
+
+# APRIRE I NOTEBOOK NEL BROWSER (eseguire in ordine 01 -> 02 -> 03)
+.venv/bin/jupyter lab notebooks/01_eda_and_sanity_check.ipynb
+.venv/bin/jupyter lab notebooks/02_train_pipeline.ipynb
+.venv/bin/jupyter lab notebooks/03_test_and_export.ipynb
+
+# OPPURE ESEGUIRLI DIRETTAMENTE DA TERMINALE (uno alla volta)
+.venv/bin/jupyter nbconvert --to notebook --execute --inplace --ExecutePreprocessor.timeout=-1 notebooks/01_eda_and_sanity_check.ipynb
+.venv/bin/jupyter nbconvert --to notebook --execute --inplace --ExecutePreprocessor.timeout=-1 notebooks/02_train_pipeline.ipynb
+.venv/bin/jupyter nbconvert --to notebook --execute --inplace --ExecutePreprocessor.timeout=-1 notebooks/03_test_and_export.ipynb
