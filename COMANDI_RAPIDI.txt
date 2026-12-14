@@ -4,6 +4,9 @@ uv venv .venv --python 3.12
 uv pip install --python .venv/bin/python torch torchvision --index-url https://download.pytorch.org/whl/cu128
 uv pip install --python .venv/bin/python -r requirements.txt
 
+# ATTIVARE IL VENV (ogni volta che apri un nuovo terminale)
+source .venv/bin/activate.fish   # (su bash/zsh usa: source .venv/bin/activate)
+
 # APRIRE I NOTEBOOK NEL BROWSER (eseguire in ordine 01 -> 02 -> 03)
 .venv/bin/jupyter lab notebooks/01_eda_and_sanity_check.ipynb
 .venv/bin/jupyter lab notebooks/02_train_pipeline.ipynb

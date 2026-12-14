@@ -1,0 +1,30 @@
+[
+  {
+    "weights": "yolo26m.pt",
+    "use_nms": true,
+    "recall": 0.9961630695443645,
+    "precision": 0.37349397590361444,
+    "boxes_per_img": 3.6489501312335957
+  },
+  {
+    "weights": "yolo26m.pt",
+    "use_nms": false,
+    "recall": 0.9928057553956835,
+    "precision": 0.385834109972041,
+    "boxes_per_img": 3.520341207349081
+  },
+  {
+    "weights": "yolo26l.pt",
+    "use_nms": true,
+    "recall": 0.996642685851319,
+    "precision": 0.38667659099367324,
+    "boxes_per_img": 3.526246719160105
+  },
+  {
+    "weights": "yolo26l.pt",
+    "use_nms": false,
+    "recall": 0.99568345323741,
+    "precision": 0.39184597961494905,
+    "boxes_per_img": 3.4763779527559056
+  }
+]
