@@ -1,13 +1,13 @@
 {
-  "weights": "yolo26m.pt",
-  "conf": 0.1,
+  "weights": "checkpoints/best_det.pt",
+  "conf": 0.05,
   "iou_nms": 0.65,
   "calibration": {
-    "scale_w": 1.0034954322349687,
-    "scale_h": 1.0168893746911243,
-    "shift_x": -0.001086365258109126,
-    "shift_y": 0.0025082995504175825
+    "scale_w": 1.000823314942563,
+    "scale_h": 1.001499572925787,
+    "shift_x": -0.0006920667412948194,
+    "shift_y": -0.0005010405250305839
   },
-  "recall_before": 0.996642685851319,
-  "recall_after": 0.996642685851319
+  "recall_before": 0.9980815347721822,
+  "recall_after": 0.9980815347721822
 }

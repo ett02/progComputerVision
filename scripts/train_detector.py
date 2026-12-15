@@ -84,17 +84,26 @@ def main():
             pseudo_iou_max=fcfg.get("pseudo_iou_max", 0.30),
         )
         run_name = f"{Path(fcfg['weights']).stem}_mpii"
-        finetune_yolo(
+        res = finetune_yolo(
             yaml_path, weights=fcfg["weights"], project="runs/detector", name=run_name,
             epochs=fcfg["epochs"], imgsz=fcfg["imgsz"], batch=fcfg["batch"],
             lr0=fcfg["lr0"], freeze=fcfg["freeze"], workers=fcfg["workers"], device=device,
         )
-        ft_best = Path("runs/detector") / run_name / "weights" / "best.pt"
-        if ft_best.exists():
+        candidates = []
+        if getattr(res, "save_dir", None) is not None:
+            candidates.append(Path(res.save_dir) / "weights" / "best.pt")
+        candidates.extend([
+            Path("runs/detector") / run_name / "weights" / "best.pt",
+            Path("runs/detect/runs/detector") / run_name / "weights" / "best.pt",
+        ])
+        ft_best = next((c for c in candidates if c.exists()), None)
+        if ft_best is not None:
             dst = CHECKPOINT_DIR / "best_det.pt"
             shutil.copy2(ft_best, dst)
             best_weights = str(dst)
-            print(f"Copiato detector fine-tuned in: {dst}")
+            print(f"Copiato detector fine-tuned in: {dst} (da {ft_best})")
+        else:
+            print(f"ATTENZIONE: best.pt non trovato nei percorsi attesi: {candidates}")
 
     if args.mode in ("sweep", "all"):
         scfg = cfg["sweep"]
