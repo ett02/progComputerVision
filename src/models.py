@@ -1,12 +1,10 @@
-"""ViTPose-Base: backbone ViT-B/16 (Hugging Face `VitPoseBackbone`) + Simple Decoder in PyTorch puro.
+"""Stadio 2: ViTPose-Base importato direttamente da Hugging Face (`VitPoseForPoseEstimation`).
 
-Struttura (2 sole classi nostre):
-    ViTPose
-      |- backbone      : VitPoseBackbone (12 blocchi Transformer, 768-D) pre-addestrato su COCO-pose
-      `- head          : SimpleDecoder   (2 x [ConvTranspose2d + BN + ReLU] + Conv 1x1 -> 16 heatmap)
-
-Il decoder e' scritto qui (nomi dei parametri identici a quelli di HF), cosi' i pesi COCO
-si caricano con un semplice `load_state_dict`.
+Partiamo dal modello ufficiale pre-addestrato su COCO-pose (`usyd-community/vitpose-base`,
+17 keypoint a 256x192) e lo adattiamo al nostro dataset MPII (16 keypoint):
+  - se `input_size` != (256, 192) (es. 384x288 in P4), interpoliamo bicubicamente i position embedding;
+  - impostiamo `num_labels = 16` sull'ultimo layer `head.conv`, copiando i pesi dei 12 keypoint
+    condivisi tra COCO e MPII (`MPII_FROM_COCO`) e lasciando i 4 specifici MPII a piccola init casuale.
 """
 from __future__ import annotations
 
@@ -15,48 +13,12 @@ import copy
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers import VitPoseBackboneConfig, VitPoseConfig, VitPoseForPoseEstimation
 
-from .constants import MPII_FROM_COCO, NUM_KEYPOINTS
+from .constants import KEYPOINT_NAMES, MPII_FROM_COCO, NUM_KEYPOINTS
 
-HF_REPO = "usyd-community/vitpose-base"  # ViTPose-B addestrato su COCO, decoder classico (deconv)
-COCO_INPUT_SIZE = (256, 192)             # (H, W) della risoluzione originale dei pesi COCO
-
-
-class SimpleDecoder(nn.Module):
-    """Decoder 'classic' di ViTPose: feature 1/16 -> heatmap 1/4 (es. 16x12 -> 64x48)."""
-
-    def __init__(self, in_channels: int = 768, channels: int = 256, num_joints: int = NUM_KEYPOINTS):
-        super().__init__()
-        self.deconv1 = nn.ConvTranspose2d(in_channels, channels, 4, stride=2, padding=1, bias=False)
-        self.batchnorm1 = nn.BatchNorm2d(channels)
-        self.deconv2 = nn.ConvTranspose2d(channels, channels, 4, stride=2, padding=1, bias=False)
-        self.batchnorm2 = nn.BatchNorm2d(channels)
-        self.conv = nn.Conv2d(channels, num_joints, kernel_size=1)
-        # init di ViTPose: pesi piccoli, cosi' i canali non pre-addestrati (4 specifici MPII) partono quasi a zero
-        for m in (self.deconv1, self.deconv2, self.conv):
-            nn.init.normal_(m.weight, std=0.001)
-        nn.init.zeros_(self.conv.bias)
-
-    def forward(self, x):
-        x = F.relu(self.batchnorm1(self.deconv1(x)))
-        x = F.relu(self.batchnorm2(self.deconv2(x)))
-        return self.conv(x)
-
-
-class ViTPose(nn.Module):
-    """Crop normalizzato (B, 3, H, W) -> 16 heatmap (B, 16, H/4, W/4)."""
-
-    def __init__(self, backbone: nn.Module, head: SimpleDecoder, patch_size: int = 16):
-        super().__init__()
-        self.backbone = backbone
-        self.head = head
-        self.patch_size = patch_size
-
-    def forward(self, x):
-        b, _, h, w = x.shape
-        tokens = self.backbone(x).feature_maps[-1]                   # (B, N, 768)
-        fmap = tokens.permute(0, 2, 1).reshape(b, -1, h // self.patch_size, w // self.patch_size)
-        return self.head(fmap)                                       # (B, 16, H/4, W/4)
+HF_REPO = "usyd-community/vitpose-base"  # ViT-B/16 + decoder classico (2x ConvTranspose2d + Conv 1x1)
+COCO_INPUT_SIZE = (256, 192)             # (H, W) nativa dei pesi COCO
 
 
 def _resized_pos_embed(pos: torch.Tensor, new_grid: tuple[int, int]) -> torch.Tensor:
@@ -70,47 +32,46 @@ def _resized_pos_embed(pos: torch.Tensor, new_grid: tuple[int, int]) -> torch.Te
 
 
 def build_model(input_size=COCO_INPUT_SIZE, pretrained: bool = True,
-                grad_checkpointing: bool = False) -> ViTPose:
-    """Costruisce ViTPose-B a 16 canali (MPII).
+                grad_checkpointing: bool = False) -> VitPoseForPoseEstimation:
+    """Costruisce `VitPoseForPoseEstimation` configurato per i 16 keypoint MPII.
 
-    pretrained=True : backbone + decoder dai pesi COCO-pose; i 12 canali dell'ultimo layer in
-                      comune con COCO (caviglie, ginocchia, anche, polsi, gomiti, spalle) sono
-                      copiati, i 4 specifici MPII (pelvis, thorax, upper neck, head top) no.
-    pretrained=False: pesi casuali (utile per i test offline).
-    input_size      : (H, W). Se diverso da 256x192 i position embedding vengono interpolati.
+    - `pretrained=True` : carica i pesi COCO-pose da Hugging Face e trasferisce i 12 giunti condivisi.
+    - `pretrained=False`: pesi casuali (usato da `load_pose_checkpoint` e dai test offline).
+    - `grad_checkpointing=True`: riduce la VRAM a risoluzione 384x288 ricalcolando le attivazioni.
     """
-    from transformers import VitPoseBackbone, VitPoseForPoseEstimation
-
     input_size = tuple(input_size)
     if pretrained:
         hf = VitPoseForPoseEstimation.from_pretrained(HF_REPO)
-        backbone_sd, head_sd, cfg = hf.backbone.state_dict(), hf.head.state_dict(), hf.backbone.config
+        cfg = copy.deepcopy(hf.config)
+        sd = hf.state_dict()
     else:
-        from transformers import VitPoseBackboneConfig
-        cfg = VitPoseBackboneConfig(out_indices=[12])
-        backbone_sd, head_sd = None, None
+        cfg = VitPoseConfig(
+            backbone_config=VitPoseBackboneConfig(image_size=input_size, out_indices=[12]),
+            use_simple_decoder=False,
+        )
+        sd = None
 
-    cfg = copy.deepcopy(cfg)
-    cfg.image_size = input_size
-    backbone = VitPoseBackbone(cfg)
-    head = SimpleDecoder()
+    cfg.backbone_config.image_size = input_size
+    cfg.id2label = {i: name for i, name in enumerate(KEYPOINT_NAMES)}
+    cfg.label2id = {name: i for i, name in enumerate(KEYPOINT_NAMES)}
+    model = VitPoseForPoseEstimation(cfg)
 
     if pretrained:
-        key = "embeddings.position_embeddings"
+        pos_key = "backbone.embeddings.position_embeddings"
         if input_size != COCO_INPUT_SIZE:
-            backbone_sd[key] = _resized_pos_embed(backbone_sd[key], (input_size[0] // 16, input_size[1] // 16))
-        backbone.load_state_dict(backbone_sd)
-
-        w, b = head_sd.pop("conv.weight"), head_sd.pop("conv.bias")      # 17 canali COCO
-        head.load_state_dict(head_sd, strict=False)
+            sd[pos_key] = _resized_pos_embed(sd[pos_key], (input_size[0] // 16, input_size[1] // 16))
+        old_w, old_b = sd.pop("head.conv.weight"), sd.pop("head.conv.bias")  # 17 canali COCO
+        model.load_state_dict(sd, strict=False)
+        nn.init.normal_(model.head.conv.weight, std=0.001)
+        nn.init.zeros_(model.head.conv.bias)
         with torch.no_grad():
             for mpii_j, coco_j in MPII_FROM_COCO.items():
-                head.conv.weight[mpii_j] = w[coco_j]
-                head.conv.bias[mpii_j] = b[coco_j]
+                model.head.conv.weight[mpii_j] = old_w[coco_j]
+                model.head.conv.bias[mpii_j] = old_b[coco_j]
 
     if grad_checkpointing:
-        if hasattr(backbone, "activation_checkpointing_enable"):
-            backbone.activation_checkpointing_enable()
+        if hasattr(model.backbone, "activation_checkpointing_enable"):
+            model.backbone.activation_checkpointing_enable()
         else:
-            backbone.gradient_checkpointing_enable()
-    return ViTPose(backbone, head)
+            model.backbone.gradient_checkpointing_enable()
+    return model

@@ -1,4 +1,4 @@
-"""Visualizzazione: scheletri MPII, confronti GT vs predizioni, curve di training e grafici."""
+"""Visualizzazione: scheletri MPII, confronti GT vs predizioni, sweep YOLO, curve e grafici."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -23,15 +23,9 @@ def _limb_color(a: int, b: int) -> tuple[int, int, int]:
     return (60, 210, 90)
 
 
-def draw_pose(
-    img_rgb: np.ndarray,
-    keypoints: np.ndarray,
-    bbox: np.ndarray | list | None = None,
-    visibility: np.ndarray | None = None,
-    score: float | None = None,
-    bbox_color: tuple[int, int, int] = (255, 220, 0),
-    thickness: int = 2,
-) -> np.ndarray:
+def draw_pose(img_rgb: np.ndarray, keypoints: np.ndarray, bbox: np.ndarray | list | None = None,
+              visibility: np.ndarray | None = None, score: float | None = None,
+              bbox_color: tuple[int, int, int] = (255, 220, 0), thickness: int = 2) -> np.ndarray:
     """Disegna bbox e scheletro MPII su una copia di `img_rgb`."""
     vis_img = img_rgb.copy()
     kps = np.asarray(keypoints, dtype=np.float32)
@@ -40,15 +34,11 @@ def draw_pose(
         x1, y1, x2, y2 = [int(round(v)) for v in bbox]
         cv2.rectangle(vis_img, (x1, y1), (x2, y2), bbox_color, thickness)
         if score is not None:
-            cv2.putText(
-                vis_img, f"{score:.2f}", (x1, max(y1 - 6, 12)),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.55, bbox_color, 2, cv2.LINE_AA,
-            )
+            cv2.putText(vis_img, f"{score:.2f}", (x1, max(y1 - 6, 12)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, bbox_color, 2, cv2.LINE_AA)
 
     def _valid(j: int) -> bool:
-        if visibility is not None and visibility[j] == -1:
-            return False
-        return bool(np.isfinite(kps[j]).all())
+        return not (visibility is not None and visibility[j] == -1) and bool(np.isfinite(kps[j]).all())
 
     for a, b in SKELETON:
         if _valid(a) and _valid(b):
@@ -66,14 +56,9 @@ def draw_pose(
     return vis_img
 
 
-def plot_gt_vs_pred(
-    img_rgb: np.ndarray,
-    gt_instances: list[dict],
-    pred_dict: dict,
-    title: str = "",
-    save_path: str | Path | None = None,
-):
-    """Affianca Ground Truth e Predizioni sulla stessa immagine."""
+def plot_gt_vs_pred(img_rgb: np.ndarray, gt_instances: list[dict], pred_dict: dict,
+                    title: str = "", save_path: str | Path | None = None):
+    """Affianca Ground Truth (sinistra) e Predizioni (destra) sulla stessa immagine."""
     left = img_rgb.copy()
     for g in gt_instances:
         left = draw_pose(left, g["keypoints"], g["bbox"], g["visibility"], bbox_color=(0, 230, 120))
@@ -83,10 +68,8 @@ def plot_gt_vs_pred(
         right = draw_pose(right, p["keypoints"], p["bbox"], score=p.get("scores"), bbox_color=(255, 200, 0))
 
     fig, axes = plt.subplots(1, 2, figsize=(14, 6))
-    axes[0].imshow(left)
-    axes[0].set_title(f"Ground Truth ({len(gt_instances)} persone)")
-    axes[1].imshow(right)
-    axes[1].set_title(f"Predizioni ({len(plist)} persone)")
+    axes[0].imshow(left);  axes[0].set_title(f"Ground Truth ({len(gt_instances)} persone)")
+    axes[1].imshow(right); axes[1].set_title(f"Predizioni ({len(plist)} persone)")
     for ax in axes:
         ax.axis("off")
     if title:
@@ -99,8 +82,27 @@ def plot_gt_vs_pred(
     return fig
 
 
+def plot_yolo_sweep(df_sweep: pd.DataFrame, save_path: str | Path | None = None):
+    """Disegna la curva Recall@0.5 al variare della confidenza e della soglia IoU NMS."""
+    fig, ax = plt.subplots(figsize=(7, 4))
+    for iou_val, g in df_sweep.groupby("iou_nms"):
+        g = g.sort_values("conf")
+        ax.plot(g["conf"], g["recall@0.5"], marker="o", label=f"IoU NMS = {iou_val}")
+    ax.axhline(0.80, color="red", ls="--", label="Sbarramento (0.80)")
+    ax.axhline(0.92, color="green", ls="--", label="Obiettivo (0.92)")
+    ax.set_xlabel("Soglia di confidenza (conf)")
+    ax.set_ylabel("Recall@0.5")
+    ax.set_title("YOLO26 — Sweep Confidenza / IoU NMS (Validation)")
+    ax.grid(alpha=0.3); ax.legend()
+    plt.tight_layout()
+    if save_path:
+        Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(save_path, dpi=150, bbox_inches="tight")
+    return fig
+
+
 def plot_training_curves(exp_dirs: dict[str, Path], save_path: str | Path | None = None):
-    """Confronta loss di training e PCKh@0.1 (hf=0.6) di piu' esperimenti dai loro history.csv."""
+    """Confronta loss di training e PCKh@0.1 di uno o piu' esperimenti dai loro `history.csv`."""
     fig, axes = plt.subplots(1, 2, figsize=(13, 4.5))
     for label, d in exp_dirs.items():
         csv_path = Path(d) / "history.csv"
@@ -108,34 +110,31 @@ def plot_training_curves(exp_dirs: dict[str, Path], save_path: str | Path | None
             continue
         h = pd.read_csv(csv_path)
         axes[0].plot(h["epoch"], h["train_loss"], label=label)
-        val = h.dropna(subset=["pckh@0.1_hf0.6"])
+        pck_col = "pckh@0.1" if "pckh@0.1" in h.columns else "pckh@0.1_hf0.6"
+        val = h.dropna(subset=[pck_col])
         if len(val):
-            axes[1].plot(val["epoch"], val["pckh@0.1_hf0.6"], marker="o", ms=3, label=label)
+            axes[1].plot(val["epoch"], val[pck_col], marker="o", ms=3, label=label)
 
-    axes[0].set_title("Training Loss")
-    axes[0].set_xlabel("Epoca")
-    axes[0].set_ylabel("Loss")
-    axes[0].grid(alpha=0.3)
-    axes[0].legend()
+    axes[0].set_title("Training Loss (piu' bassa = meglio)")
+    axes[0].set_xlabel("Epoca"); axes[0].set_ylabel("MSE Loss")
+    axes[0].grid(alpha=0.3); axes[0].legend()
 
-    axes[1].set_title("Validation PCKh@0.1 (0.6·diag)")
-    axes[1].set_xlabel("Epoca")
-    axes[1].set_ylabel("PCKh@0.1")
+    axes[1].set_title("Validation PCKh@0.1 (piu' alto = meglio)")
+    axes[1].set_xlabel("Epoca"); axes[1].set_ylabel("PCKh@0.1")
     axes[1].axhline(0.34, color="gray", ls="--", lw=1, label="Baseline-1 (0.34)")
     axes[1].axhline(0.38, color="green", ls="--", lw=1, label="Baseline-2 (0.38)")
-    axes[1].grid(alpha=0.3)
-    axes[1].legend()
+    axes[1].grid(alpha=0.3); axes[1].legend()
 
     plt.tight_layout()
     if save_path:
         Path(save_path).parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(save_path, dpi=150, bbox_inches="tight")
-        plt.close(fig)
     return fig
 
 
 def plot_per_joint_pckh(per_joint: dict[str, float], title: str = "PCKh@0.1 per articolazione",
                         save_path: str | Path | None = None):
+    """Istogramma dell'accuratezza PCKh@0.1 per ciascuno dei 16 keypoint MPII."""
     names = list(KEYPOINT_NAMES)
     vals = [per_joint.get(n, 0.0) for n in names]
     fig, ax = plt.subplots(figsize=(11, 4.5))
@@ -152,5 +151,4 @@ def plot_per_joint_pckh(per_joint: dict[str, float], title: str = "PCKh@0.1 per 
     if save_path:
         Path(save_path).parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(save_path, dpi=150, bbox_inches="tight")
-        plt.close(fig)
     return fig

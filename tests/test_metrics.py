@@ -24,18 +24,21 @@ def _gt():
 
 def test_pckh_perfect_and_shifted():
     kp, vis = _gt()
-    head = np.array([0, 0, 30, 40.0])  # diag 50 -> 0.6*50*0.1 = 3 px
+    head = np.array([0, 0, 30, 40.0])  # diag 50 -> soglia 0.1 * 0.6 * 50 = 3 px
     gt = {"a.jpg": [{"bbox": [0, 0, 200, 200], "keypoints": kp, "visibility": vis, "head_bbox": head}]}
     pred = {"a.jpg": {"0": {"bbox": [0, 0, 200, 200], "scores": 0.9, "keypoints": kp.tolist()}}}
     r = evaluate(gt, pred)
-    assert r["recall@0.5"] == 1.0 and r["pckh@0.1_hf0.6"] == 1.0
-    shifted = kp + np.array([4.0, 0.0])  # 4px: fuori per hf=0.6 (3px), dentro per hf=1 (5px)
-    pred["a.jpg"]["0"]["keypoints"] = shifted.tolist()
-    r = evaluate(gt, pred)
-    assert r["pckh@0.1_hf0.6"] == 0.0 and r["pckh@0.1_hf1"] == 1.0
+    assert r["recall@0.5"] == 1.0 and r["pckh@0.1"] == 1.0
+
+    # 2 px < 3 px -> ancora corretto; 4 px > 3 px -> sbagliato
+    pred["a.jpg"]["0"]["keypoints"] = (kp + np.array([2.0, 0.0])).tolist()
+    assert evaluate(gt, pred)["pckh@0.1"] == 1.0
+    pred["a.jpg"]["0"]["keypoints"] = (kp + np.array([4.0, 0.0])).tolist()
+    assert evaluate(gt, pred)["pckh@0.1"] == 0.0
+
     # nessuna predizione: recall 0, pckh strict 0
     r = evaluate(gt, {})
-    assert r["recall@0.5"] == 0.0 and r["pckh@0.1_hf0.6"] == 0.0
+    assert r["recall@0.5"] == 0.0 and r["pckh@0.1"] == 0.0
 
 
 def test_flip_index_involution():

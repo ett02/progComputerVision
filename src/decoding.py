@@ -1,10 +1,10 @@
-"""Decoding delle heatmap: argmax, DARK (Distribution-Aware), flip-test, riproiezione.
+"""Decoding delle heatmap: argmax, DARK (Distribution-Aware), Flip-Test e riproiezione.
 
 DARK (Zhang et al., CVPR 2020):
-  1. modulazione: blur gaussiano della heatmap (rende la distribuzione piu' gaussiana)
-  2. passaggio al logaritmo: per una gaussiana log(G) e' quadratica
-  3. espansione di Taylor al 2o ordine nel massimo:  mu = m - H^{-1} * grad
-Su una gaussiana perfetta il risultato e' esatto (errore sub-pixel ~ 0).
+  1. modulazione: blur gaussiano della heatmap (rende la distribuzione piu' liscia/gaussiana);
+  2. logaritmo: per una gaussiana, log(G) e' una parabola quadratica;
+  3. sviluppo di Taylor al 2o ordine nel massimo: mu = m - H^{-1} * grad.
+Su una gaussiana perfetta l'errore sub-pixel e' ~0.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from .transforms import affine_points
 
 
 def get_max_preds(heatmaps: np.ndarray):
-    """heatmaps (N, K, H, W) -> coords (N, K, 2) interi (x, y) e maxvals (N, K)."""
+    """heatmaps (N, K, H, W) -> coordinate intere (N, K, 2) e valori di picco (N, K)."""
     n, k, h, w = heatmaps.shape
     flat = heatmaps.reshape(n, k, -1)
     idx = flat.argmax(axis=2)
@@ -47,11 +47,9 @@ def gaussian_modulation(heatmaps: np.ndarray, kernel: int = 11) -> np.ndarray:
 
 
 def _taylor(log_hm: np.ndarray, coord: np.ndarray) -> np.ndarray:
-    """Raffinamento di Taylor del 2o ordine su una singola heatmap logaritmica."""
+    """Raffinamento sub-pixel di Taylor del 2o ordine su una heatmap logaritmica."""
     h, w = log_hm.shape
     px, py = int(coord[0]), int(coord[1])
-    # differenze centrali a passo 1: esatte per una forma quadratica, servono solo i
-    # vicini immediati (cosi' si raffinano anche i picchi a 1 pixel dal bordo)
     if 0 < px < w - 1 and 0 < py < h - 1:
         L = log_hm
         dx = 0.5 * (L[py, px + 1] - L[py, px - 1])
@@ -63,33 +61,29 @@ def _taylor(log_hm: np.ndarray, coord: np.ndarray) -> np.ndarray:
         if det != 0:
             hess_inv = np.array([[dyy, -dxy], [-dxy, dxx]]) / det
             offset = -hess_inv @ np.array([dx, dy])
-            if np.all(np.abs(offset) < 1.5):  # protezione da derivate degeneri
+            if np.all(np.abs(offset) < 1.5):  # guardia contro derivate rumorose
                 return coord + offset.astype(np.float32)
     return coord
 
 
 def decode_heatmaps(heatmaps: np.ndarray, method: str = "dark", blur_kernel: int = 11):
-    """heatmaps (N, K, H, W) -> coords (N, K, 2) sub-pixel in coordinate heatmap, maxvals.
-
-    method: 'argmax' | 'dark'.
-    """
+    """heatmaps (N, K, H, W) -> coordinate sub-pixel (N, K, 2) in spazio heatmap e maxvals."""
     heatmaps = np.asarray(heatmaps, dtype=np.float32)
     coords, maxvals = get_max_preds(heatmaps)
-    n, k, h, w = heatmaps.shape
     if method == "argmax":
         return coords, maxvals
     if method == "dark":
         hms = gaussian_modulation(heatmaps, blur_kernel) if blur_kernel and blur_kernel > 1 else heatmaps
         log_hms = np.log(np.maximum(hms, 1e-10))
-        for i in range(n):
-            for j in range(k):
+        for i in range(heatmaps.shape[0]):
+            for j in range(heatmaps.shape[1]):
                 coords[i, j] = _taylor(log_hms[i, j], coords[i, j])
         return coords, maxvals
     raise ValueError(f"metodo di decoding sconosciuto: {method}")
 
 
 def hm_to_original(coords_hm: np.ndarray, inv_mats: np.ndarray) -> np.ndarray:
-    """Riproietta (N, K, 2) coordinate heatmap -> immagine originale con le inverse (N, 2, 3)."""
+    """Riproietta (N, K, 2) da spazio heatmap a immagine originale tramite le inverse (N, 2, 3)."""
     out = np.zeros_like(coords_hm, dtype=np.float32)
     for i in range(coords_hm.shape[0]):
         out[i] = affine_points(coords_hm[i], inv_mats[i])
@@ -99,17 +93,16 @@ def hm_to_original(coords_hm: np.ndarray, inv_mats: np.ndarray) -> np.ndarray:
 @torch.no_grad()
 def predict_heatmaps(model, images: torch.Tensor, flip_test: bool = True,
                      amp_dtype: torch.dtype | None = torch.bfloat16) -> torch.Tensor:
-    """Forward con flip-test opzionale.
+    """Forward di `VitPoseForPoseEstimation` con Flip-Test (TTA) opzionale.
 
-    Grazie alla trasformazione unbiased (UDP) il flip del crop corrisponde esattamente al
-    flip della heatmap: non serve lo shift di 1 pixel usato nelle implementazioni classiche.
+    Grazie a UDP il flip del crop coincide esattamente con il flip della heatmap (nessuno shift).
     """
     device_type = images.device.type
     use_amp = amp_dtype is not None and device_type == "cuda"
     with torch.autocast(device_type=device_type, dtype=amp_dtype or torch.float32, enabled=use_amp):
-        hm = model(images).float()
+        hm = model(images).heatmaps.float()
         if flip_test:
-            hm_f = model(torch.flip(images, dims=[3])).float()
+            hm_f = model(torch.flip(images, dims=[3])).heatmaps.float()
             hm_f = torch.flip(hm_f, dims=[3])[:, flip_index()]
             hm = 0.5 * (hm + hm_f)
     return hm

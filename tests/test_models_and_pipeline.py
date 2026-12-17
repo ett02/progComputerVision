@@ -1,42 +1,41 @@
-"""Test dei moduli ViTPose, loss, dataset, pipeline e validatore dello schema JSON."""
+"""Test dei moduli ViTPose (Hugging Face), loss, dataset, pipeline e validatore JSON."""
 import numpy as np
 import torch
 
 from src.constants import NUM_KEYPOINTS, TRAIN_IMG_DIR, TRAIN_PKL
 from src.dataset import PoseDataset, get_split, load_annotations
 from src.decoding import predict_heatmaps
-from src.losses import JointsMSELoss
 from src.models import build_model
 from src.pipeline import TopDownPipeline, validate_predictions
-from src.train_pose import DEFAULT_CFG, EXPERIMENTS, get_cfg
+from src.train_pose import DEFAULT_CFG, EXPERIMENTS, get_cfg, pose_mse_loss
 
 
 def test_vitpose_shapes():
     for in_sz, hm_sz in [((256, 192), (64, 48)), ((384, 288), (96, 72))]:
         m = build_model(in_sz, pretrained=False).eval()
         with torch.no_grad():
-            y = m(torch.randn(2, 3, *in_sz))
+            y = m(torch.randn(2, 3, *in_sz)).heatmaps
         assert y.shape == (2, NUM_KEYPOINTS, *hm_sz)
 
 
-def test_loss_masking_and_ohkm():
+def test_pose_mse_loss_masking():
     pred = torch.ones(2, 16, 8, 8)
     target = torch.zeros(2, 16, 8, 8)
     w = torch.zeros(2, 16)
-    assert JointsMSELoss()(pred, target, w).item() == 0.0  # tutto mascherato
+    assert pose_mse_loss(pred, target, w).item() == 0.0  # tutto mascherato
 
     w[:, :8] = 1.0
-    # 8 keypoint attivi con loss 0.5, 8 mascherati con 0 -> MSE = 0.25, OHKM(top8) = 0.5
-    assert np.isclose(JointsMSELoss()(pred, target, w).item(), 0.25)
-    assert np.isclose(JointsMSELoss(topk=8)(pred, target, w).item(), 0.5)
+    # 8 keypoint attivi con loss 0.5, 8 mascherati con 0 -> media = 0.25
+    assert np.isclose(pose_mse_loss(pred, target, w).item(), 0.25)
 
 
 def test_experiment_configs():
-    assert get_cfg("p2_b256_ohkm_coco")["loss_topk"] == 8
+    assert set(EXPERIMENTS) == {"p1_b256_mse_coco", "p4_b384_mse_coco"}
     p4 = get_cfg("p4_b384_mse_coco")
     assert p4["input_size"] == (384, 288) and p4["heatmap_size"] == (96, 72)
     assert p4["input_size"][0] // 4 == p4["heatmap_size"][0]
-    assert all(set(o) <= set(DEFAULT_CFG) for o in EXPERIMENTS.values())  # nessun override con chiave sconosciuta
+    allowed = set(DEFAULT_CFG) | {"label"}
+    assert all(set(o) <= allowed for o in EXPERIMENTS.values())
 
 
 def test_pose_dataset_real_samples():
@@ -52,7 +51,7 @@ def test_pose_dataset_real_samples():
 
 
 def test_flip_predict_and_pipeline_schema():
-    class _DummyDet:  # finto detector: restituisce sempre il box GT della prima riga
+    class _DummyDet:
         def __init__(self, box):
             self.box = np.asarray(box, dtype=np.float32).reshape(1, 4)
 

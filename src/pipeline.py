@@ -1,6 +1,6 @@
-"""Pipeline Top-Down 2-Stage: YOLO26 -> ritaglio affine -> ViTPose (+ Flip-Test + DARK) -> JSON.
+"""Pipeline Top-Down 2-Stage: YOLO26 -> ritaglio affine UDP -> ViTPose (+ Flip-Test + DARK) -> JSON.
 
-Formato esatto di `281116_280867.json` (coordinate 0-based sull'immagine originale):
+Formato esatto di `outputs/281116_280867.json` (coordinate 0-based sull'immagine originale):
 {
   "018340451.jpg": {
     "0": {"bbox": [x1, y1, x2, y2], "scores": 0.9989, "keypoints": [[x0, y0], ..., [x15, y15]]},
@@ -17,17 +17,18 @@ from pathlib import Path
 import numpy as np
 import torch
 from tqdm import tqdm
+from transformers import VitPoseForPoseEstimation
 
 from .constants import NUM_KEYPOINTS, SUBMISSION_PATH, TEST_IMG_DIR
 from .dataset import load_test_annotations_names, normalize_image, read_rgb
 from .decoding import decode_heatmaps, hm_to_original, predict_heatmaps
 from .detector import PersonDetector
-from .models import ViTPose, build_model
-from .transforms import bbox_to_center_scale, get_affine_transform, warp_crop
+from .models import build_model
+from .transforms import bbox_to_center_scale, crop_person
 
 
 def load_pose_checkpoint(ckpt_path: str | Path, device: torch.device | None = None):
-    """Carica un checkpoint salvato da `train_pose.py` -> (model in eval, cfg)."""
+    """Carica un checkpoint salvato da `train_pose.py` -> `(model in eval, cfg)`."""
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     cfg = ckpt["config"]
@@ -37,16 +38,16 @@ def load_pose_checkpoint(ckpt_path: str | Path, device: torch.device | None = No
 
 
 class TopDownPipeline:
-    """Stadio 1 (PersonDetector) + ponte affine + Stadio 2 (ViTPose) + decoding + riproiezione."""
+    """Collega Stadio 1 (PersonDetector) + ponte affine UDP + Stadio 2 (ViTPose) + DARK."""
 
-    def __init__(self, detector: PersonDetector, pose_model: ViTPose, input_size=(256, 192),
-                 heatmap_size=(64, 48), bbox_padding: float = 1.25, flip_test: bool = True,
-                 decode_method: str = "dark", blur_kernel: int = 11, pose_batch_size: int = 32,
-                 device: torch.device | None = None):
+    def __init__(self, detector: PersonDetector, pose_model: VitPoseForPoseEstimation,
+                 input_size=(256, 192), heatmap_size=(64, 48), bbox_padding: float = 1.25,
+                 flip_test: bool = True, decode_method: str = "dark", blur_kernel: int = 11,
+                 pose_batch_size: int = 32, device: torch.device | None = None):
         self.detector = detector
         self.pose_model = pose_model.eval()
-        self.in_h, self.in_w = input_size
-        self.hm_h, self.hm_w = heatmap_size
+        self.input_size = tuple(input_size)
+        self.heatmap_size = tuple(heatmap_size)
         self.bbox_padding = bbox_padding
         self.flip_test = flip_test
         self.decode_method = decode_method
@@ -56,8 +57,8 @@ class TopDownPipeline:
         self.amp_dtype = torch.bfloat16 if self.device.type == "cuda" else None
 
     @classmethod
-    def from_checkpoints(cls, det_weights, pose_ckpt, det_imgsz: int = 960, det_conf: float = 0.15,
-                         det_iou: float = 0.70, flip_test: bool = True, decode_method: str = "dark",
+    def from_checkpoints(cls, det_weights, pose_ckpt, det_imgsz: int = 960, det_conf: float = 0.05,
+                         det_iou: float = 0.65, flip_test: bool = True, decode_method: str = "dark",
                          device: torch.device | None = None) -> "TopDownPipeline":
         device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         detector = PersonDetector(det_weights, det_imgsz, det_conf, det_iou, use_nms=True,
@@ -68,16 +69,17 @@ class TopDownPipeline:
 
     @torch.no_grad()
     def predict_poses(self, img_rgb: np.ndarray, boxes: np.ndarray) -> np.ndarray:
-        """Stadio 2 su M box della stessa immagine -> keypoints (M, 16, 2), 0-based, immagine originale."""
+        """Stadio 2 su M box della stessa immagine -> keypoints `(M, 16, 2)` 0-based sull'originale."""
         if len(boxes) == 0:
             return np.zeros((0, NUM_KEYPOINTS, 2), dtype=np.float32)
 
+        aspect = self.input_size[1] / self.input_size[0]
         crops, inv_mats = [], []
         for b in boxes:
-            center, scale = bbox_to_center_scale(b, self.in_w / self.in_h, self.bbox_padding)
-            m_in = get_affine_transform(center, scale, 0.0, (self.in_w, self.in_h))
-            crops.append(normalize_image(warp_crop(img_rgb, m_in, (self.in_w, self.in_h))))
-            inv_mats.append(get_affine_transform(center, scale, 0.0, (self.hm_w, self.hm_h), inv=True))
+            center, scale = bbox_to_center_scale(b, aspect, self.bbox_padding)
+            crop, _, inv_hm = crop_person(img_rgb, center, scale, self.input_size, self.heatmap_size)
+            crops.append(normalize_image(crop))
+            inv_mats.append(inv_hm)
 
         out = []
         for i in range(0, len(crops), self.pose_batch_size):
@@ -94,7 +96,7 @@ class TopDownPipeline:
 
     def predict_dataset(self, image_names: list[str], img_dir: str | Path = TEST_IMG_DIR,
                         det_batch_size: int = 16, desc: str = "End-to-End") -> dict[str, dict]:
-        """Immagini -> {image_name: {"0": {bbox, scores, keypoints}, ...}} (dict vuoto se nessuna persona)."""
+        """Immagini -> `{image_name: {"0": {bbox, scores, keypoints}, ...}}` (`{}` se nessuna persona)."""
         img_dir = Path(img_dir)
         dets = self.detector.predict_images([img_dir / n for n in image_names], det_batch_size,
                                             desc=f"{desc} [Stadio 1]")

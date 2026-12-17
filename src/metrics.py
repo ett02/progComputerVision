@@ -1,10 +1,9 @@
-"""Metriche ufficiali: Recall@0.5 (detection) e PCKh@alpha (pose).
+"""Metriche ufficiali: Recall@0.5 (detection) e PCKh@0.1 (pose, standard MPII 0.6 * diag testa).
 
-Matching predizione <-> GT: greedy one-to-one per IoU decrescente (IoU >= soglia).
-PCKh per istanza (formula della traccia):
-    PCKh@a = 1/N * sum_i  1[ ||k_hat_i - k_i||_2 / d_head < a ]
-con N = keypoint annotati (vis != -1) e d_head = head_factor * diagonale del box testa.
-Standard MPII: head_factor = 0.6. Una GT non matchata conta 0 (caso peggiore).
+Matching predizione <-> GT: greedy one-to-one per IoU decrescente (IoU >= 0.5).
+Formula PCKh@0.1 per istanza:
+    PCKh@0.1 = 1/N * sum_i  1[ ||k_hat_i - k_i||_2 / (0.6 * diag(head_bbox)) < 0.1 ]
+con N = keypoint annotati (vis != -1). Una persona GT non trovata dal detector conta 0 (strict).
 """
 from __future__ import annotations
 
@@ -14,7 +13,7 @@ from .constants import KEYPOINT_NAMES, NUM_KEYPOINTS
 
 
 def box_iou(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """IoU tra box (N,4) e (M,4) in formato [x1,y1,x2,y2] -> (N, M)."""
+    """IoU tra box (N, 4) e (M, 4) in formato [x1, y1, x2, y2] -> matrice (N, M)."""
     a = np.asarray(a, dtype=np.float64).reshape(-1, 4)
     b = np.asarray(b, dtype=np.float64).reshape(-1, 4)
     if len(a) == 0 or len(b) == 0:
@@ -30,14 +29,13 @@ def box_iou(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def match_boxes(gt_boxes, pred_boxes, iou_thr: float = 0.5):
-    """Matching greedy one-to-one. Restituisce lista di (gt_idx, pred_idx, iou)."""
+    """Matching greedy one-to-one. Restituisce lista di `(gt_idx, pred_idx, iou)`."""
     iou = box_iou(gt_boxes, pred_boxes)
-    matches = []
     if iou.size == 0:
-        return matches
+        return []
     pairs = np.argwhere(iou >= iou_thr)
     order = np.argsort(-iou[pairs[:, 0], pairs[:, 1]])
-    used_g, used_p = set(), set()
+    matches, used_g, used_p = [], set(), set()
     for gi, pi in pairs[order]:
         if gi in used_g or pi in used_p:
             continue
@@ -48,28 +46,20 @@ def match_boxes(gt_boxes, pred_boxes, iou_thr: float = 0.5):
 
 
 def head_size(head_bbox, head_factor: float = 0.6) -> float:
+    """Dimensione normalizzata della testa (standard MPII: `0.6 * diagonale`)."""
     x1, y1, x2, y2 = [float(v) for v in head_bbox]
     return head_factor * float(np.hypot(x2 - x1, y2 - y1))
 
 
 def evaluate(gt: dict, preds: dict, iou_thr: float = 0.5, alpha: float = 0.1) -> dict:
-    """Valutazione completa.
-
-    gt:    {image_name: [ {bbox, keypoints (16,2) 0-based, visibility (16,), head_bbox}, ...]}
-    preds: {image_name: {"0": {bbox, scores, keypoints}, ...}}  (stesso schema del JSON)
-
-    Restituisce recall/precision dei box e PCKh@alpha calcolato con d_head = 0.6*diag
-    (chiave `pckh@0.1_hf0.6`, usata per scegliere i modelli) e 1.0*diag (`pckh@0.1_hf1`).
-    """
-    factors = (0.6, 1.0)
+    """Valutazione completa (Recall@0.5, Precision@0.5, PCKh@0.1 e accuratezza per articolazione)."""
     n_gt = n_pred = n_matched = 0
-    inst_scores = {hf: [] for hf in factors}
-    joint_hits = np.zeros(NUM_KEYPOINTS)  # solo hf=0.6
+    inst_scores = []
+    joint_hits = np.zeros(NUM_KEYPOINTS)
     joint_tot = np.zeros(NUM_KEYPOINTS)
 
     for img_name, gts in gt.items():
-        p = preds.get(img_name, {}) or {}
-        plist = list(p.values())
+        plist = list((preds.get(img_name, {}) or {}).values())
         n_pred += len(plist)
         n_gt += len(gts)
         gt_boxes = np.array([g["bbox"] for g in gts], dtype=np.float64).reshape(-1, 4)
@@ -88,27 +78,23 @@ def evaluate(gt: dict, preds: dict, iou_thr: float = 0.5, alpha: float = 0.1) ->
                 dist = np.linalg.norm(pk - np.asarray(g["keypoints"], dtype=np.float64), axis=1)
             else:
                 dist = np.full(NUM_KEYPOINTS, np.inf)
-            for hf in factors:
-                hit = (dist / max(head_size(g["head_bbox"], hf), 1e-6) < alpha) & ann
-                inst_scores[hf].append(hit.sum() / ann.sum())
-                if hf == 0.6:
-                    joint_hits += hit
+            hit = (dist / max(head_size(g["head_bbox"], 0.6), 1e-6) < alpha) & ann
+            inst_scores.append(hit.sum() / ann.sum())
+            joint_hits += hit
 
-    res = {
+    return {
         "n_gt": n_gt, "n_pred": n_pred,
         "recall@0.5": n_matched / max(n_gt, 1),
         "precision@0.5": n_matched / max(n_pred, 1),
-        "pckh@0.1_hf0.6": float(np.mean(inst_scores[0.6])) if inst_scores[0.6] else 0.0,
-        "pckh@0.1_hf1": float(np.mean(inst_scores[1.0])) if inst_scores[1.0] else 0.0,
-        "per_joint_hf0.6": {KEYPOINT_NAMES[j]: float(joint_hits[j] / max(joint_tot[j], 1))
-                            for j in range(NUM_KEYPOINTS)},
+        "pckh@0.1": float(np.mean(inst_scores)) if inst_scores else 0.0,
+        "per_joint": {KEYPOINT_NAMES[j]: float(joint_hits[j] / max(joint_tot[j], 1))
+                      for j in range(NUM_KEYPOINTS)},
     }
-    return res
 
 
 def detection_recall(gt_boxes_by_img: dict, pred_boxes_by_img: dict, iou_thr: float = 0.5):
-    """Recall@iou con matching one-to-one. pred_boxes_by_img: {img: (M,4)}."""
-    tot, hit, npred = 0, 0, 0
+    """Recall@0.5, Precision@0.5 e box medi per immagine del solo detector."""
+    tot = hit = npred = 0
     for img, gb in gt_boxes_by_img.items():
         pb = pred_boxes_by_img.get(img, np.zeros((0, 4)))
         npred += len(pb)
@@ -119,5 +105,5 @@ def detection_recall(gt_boxes_by_img: dict, pred_boxes_by_img: dict, iou_thr: fl
 
 
 def summarize(res: dict) -> str:
-    keys = [k for k in res if k.startswith(("recall", "precision", "pckh"))]
+    keys = [k for k in ("recall@0.5", "precision@0.5", "pckh@0.1") if k in res]
     return " | ".join(f"{k}={res[k]:.4f}" for k in keys)
