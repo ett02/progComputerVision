@@ -5,7 +5,6 @@
 # Passo 2 — installa il resto (torch/torchvision sono esclusi qui sotto per non sovrascrivere cu128):
 #   uv pip install --python .venv/bin/python -r requirements.txt
 ultralytics>=8.4
-timm>=1.0
 transformers>=4.50
 safetensors
 huggingface_hub
@@ -17,7 +16,6 @@ pyarrow
 numpy>=2
 matplotlib
 tqdm
-pyyaml
 pytest
 ipykernel
 jupyter

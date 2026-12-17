@@ -4,11 +4,9 @@ Matching predizione <-> GT: greedy one-to-one per IoU decrescente (IoU >= soglia
 PCKh per istanza (formula della traccia):
     PCKh@a = 1/N * sum_i  1[ ||k_hat_i - k_i||_2 / d_head < a ]
 con N = keypoint annotati (vis != -1) e d_head = head_factor * diagonale del box testa.
-Standard MPII: head_factor = 0.6. Le GT non matchate contano 0 (modalita' 'strict').
+Standard MPII: head_factor = 0.6. Una GT non matchata conta 0 (caso peggiore).
 """
 from __future__ import annotations
-
-from collections import defaultdict
 
 import numpy as np
 
@@ -54,67 +52,57 @@ def head_size(head_bbox, head_factor: float = 0.6) -> float:
     return head_factor * float(np.hypot(x2 - x1, y2 - y1))
 
 
-def evaluate(gt: dict, preds: dict, iou_thr: float = 0.5, alpha: float = 0.1,
-             head_factors=(0.6, 1.0)) -> dict:
+def evaluate(gt: dict, preds: dict, iou_thr: float = 0.5, alpha: float = 0.1) -> dict:
     """Valutazione completa.
 
     gt:    {image_name: [ {bbox, keypoints (16,2) 0-based, visibility (16,), head_bbox}, ...]}
     preds: {image_name: {"0": {bbox, scores, keypoints}, ...}}  (stesso schema del JSON)
+
+    Restituisce recall/precision dei box e PCKh@alpha calcolato con d_head = 0.6*diag
+    (chiave `pckh@0.1_hf0.6`, usata per scegliere i modelli) e 1.0*diag (`pckh@0.1_hf1`).
     """
-    n_gt, n_matched, n_pred = 0, 0, 0
-    res = {}
-    per_inst = {hf: [] for hf in head_factors}           # strict (non matchate = 0)
-    per_inst_matched = {hf: [] for hf in head_factors}   # solo GT matchate
-    joint_hits = {hf: np.zeros(NUM_KEYPOINTS) for hf in head_factors}
+    factors = (0.6, 1.0)
+    n_gt = n_pred = n_matched = 0
+    inst_scores = {hf: [] for hf in factors}
+    joint_hits = np.zeros(NUM_KEYPOINTS)  # solo hf=0.6
     joint_tot = np.zeros(NUM_KEYPOINTS)
-    errors_norm = []  # errore normalizzato per analisi
+
     for img_name, gts in gt.items():
         p = preds.get(img_name, {}) or {}
-        plist = list(p.values()) if isinstance(p, dict) else list(p)
+        plist = list(p.values())
         n_pred += len(plist)
+        n_gt += len(gts)
         gt_boxes = np.array([g["bbox"] for g in gts], dtype=np.float64).reshape(-1, 4)
         pr_boxes = np.array([q["bbox"] for q in plist], dtype=np.float64).reshape(-1, 4)
         matches = match_boxes(gt_boxes, pr_boxes, iou_thr)
-        mdict = {gi: pi for gi, pi, _ in matches}
-        n_gt += len(gts)
         n_matched += len(matches)
+        mdict = {gi: pi for gi, pi, _ in matches}
+
         for gi, g in enumerate(gts):
-            vis = np.asarray(g["visibility"])
-            ann = vis != -1
+            ann = np.asarray(g["visibility"]) != -1
             if ann.sum() == 0:
                 continue
             joint_tot += ann
-            gk = np.asarray(g["keypoints"], dtype=np.float64)
             if gi in mdict:
                 pk = np.asarray(plist[mdict[gi]]["keypoints"], dtype=np.float64)
-                dist = np.linalg.norm(pk - gk, axis=1)
+                dist = np.linalg.norm(pk - np.asarray(g["keypoints"], dtype=np.float64), axis=1)
             else:
                 dist = np.full(NUM_KEYPOINTS, np.inf)
-            for hf in head_factors:
-                hs = max(head_size(g["head_bbox"], hf), 1e-6)
-                hit = (dist / hs < alpha) & ann
-                joint_hits[hf] += hit
-                score = hit.sum() / ann.sum()
-                per_inst[hf].append(score)
-                if gi in mdict:
-                    per_inst_matched[hf].append(score)
-            if gi in mdict:
-                hs = max(head_size(g["head_bbox"], head_factors[0]), 1e-6)
-                errors_norm.append(np.where(ann, dist / hs, np.nan))
-    res["n_gt"] = n_gt
-    res["n_pred"] = n_pred
-    res["recall@0.5"] = n_matched / max(n_gt, 1)
-    res["precision@0.5"] = n_matched / max(n_pred, 1)
-    for hf in head_factors:
-        tag = f"hf{hf:g}"
-        res[f"pckh@{alpha:g}_{tag}"] = float(np.mean(per_inst[hf])) if per_inst[hf] else 0.0
-        res[f"pckh@{alpha:g}_{tag}_matched"] = (
-            float(np.mean(per_inst_matched[hf])) if per_inst_matched[hf] else 0.0)
-        res[f"pckh@{alpha:g}_{tag}_jointlevel"] = float(joint_hits[hf].sum() / max(joint_tot.sum(), 1))
-        res[f"per_joint_{tag}"] = {
-            KEYPOINT_NAMES[j]: float(joint_hits[hf][j] / max(joint_tot[j], 1)) for j in range(NUM_KEYPOINTS)
-        }
-    res["errors_norm"] = np.array(errors_norm) if errors_norm else np.zeros((0, NUM_KEYPOINTS))
+            for hf in factors:
+                hit = (dist / max(head_size(g["head_bbox"], hf), 1e-6) < alpha) & ann
+                inst_scores[hf].append(hit.sum() / ann.sum())
+                if hf == 0.6:
+                    joint_hits += hit
+
+    res = {
+        "n_gt": n_gt, "n_pred": n_pred,
+        "recall@0.5": n_matched / max(n_gt, 1),
+        "precision@0.5": n_matched / max(n_pred, 1),
+        "pckh@0.1_hf0.6": float(np.mean(inst_scores[0.6])) if inst_scores[0.6] else 0.0,
+        "pckh@0.1_hf1": float(np.mean(inst_scores[1.0])) if inst_scores[1.0] else 0.0,
+        "per_joint_hf0.6": {KEYPOINT_NAMES[j]: float(joint_hits[j] / max(joint_tot[j], 1))
+                            for j in range(NUM_KEYPOINTS)},
+    }
     return res
 
 
@@ -130,6 +118,6 @@ def detection_recall(gt_boxes_by_img: dict, pred_boxes_by_img: dict, iou_thr: fl
             "boxes_per_img": npred / max(len(gt_boxes_by_img), 1)}
 
 
-def summarize(res: dict, alpha: float = 0.1) -> str:
+def summarize(res: dict) -> str:
     keys = [k for k in res if k.startswith(("recall", "precision", "pckh"))]
     return " | ".join(f"{k}={res[k]:.4f}" for k in keys)

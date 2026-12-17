@@ -14,8 +14,7 @@ from torch.utils.data import Dataset
 
 from .constants import (IMAGENET_MEAN, IMAGENET_STD, NUM_KEYPOINTS, SPLIT_DIR, TEST_PKL,
                         TRAIN_IMG_DIR, TRAIN_PKL)
-from .targets import generate_heatmaps
-from .transforms import (affine_points, bbox_to_center_scale, flip_joints_order,
+from .transforms import (affine_points, bbox_to_center_scale, flip_joints_order, generate_heatmaps,
                          get_affine_transform, half_body_transform, sample_augmentation, warp_crop)
 
 
@@ -111,8 +110,7 @@ class PoseDataset(Dataset):
 
     def __init__(self, df: pd.DataFrame, img_dir: str | Path = TRAIN_IMG_DIR, train: bool = True,
                  input_size=(256, 192), heatmap_size=(64, 48), sigma: float = 2.0,
-                 bbox_padding: float = 1.25, vis0_weight: float = 1.0, aug: dict | None = None,
-                 boxes: list | None = None):
+                 bbox_padding: float = 1.25, vis0_weight: float = 1.0, aug: dict | None = None):
         assert "test" not in str(img_dir) or not train, "il test set non puo' essere usato in training"
         self.df = df.reset_index(drop=True)
         self.img_dir = Path(img_dir)
@@ -124,7 +122,6 @@ class PoseDataset(Dataset):
         self.padding = bbox_padding
         self.vis0_weight = vis0_weight
         self.aug = aug or {}
-        self.boxes = boxes  # box alternativi (es. predetti da YOLO) per la valutazione
         self.rng = np.random.default_rng()
         self.photometric = A.Compose([
             A.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.0,
@@ -148,7 +145,7 @@ class PoseDataset(Dataset):
         img = read_rgb(self.img_dir / r["image_name"])
         joints = r["keypoints"].copy()
         vis = r["visibility"].copy()
-        bbox = self.boxes[idx] if self.boxes is not None else r["bbox"]
+        bbox = r["bbox"]
         center, scale = bbox_to_center_scale(bbox, self.aspect, self.padding)
         rot, flip = 0.0, False
 

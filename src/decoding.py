@@ -71,21 +71,12 @@ def _taylor(log_hm: np.ndarray, coord: np.ndarray) -> np.ndarray:
 def decode_heatmaps(heatmaps: np.ndarray, method: str = "dark", blur_kernel: int = 11):
     """heatmaps (N, K, H, W) -> coords (N, K, 2) sub-pixel in coordinate heatmap, maxvals.
 
-    method: 'argmax' | 'quarter' (argmax + 0.25 verso il vicino maggiore) | 'dark'.
+    method: 'argmax' | 'dark'.
     """
     heatmaps = np.asarray(heatmaps, dtype=np.float32)
     coords, maxvals = get_max_preds(heatmaps)
     n, k, h, w = heatmaps.shape
     if method == "argmax":
-        return coords, maxvals
-    if method == "quarter":
-        for i in range(n):
-            for j in range(k):
-                hm = heatmaps[i, j]
-                px, py = int(coords[i, j, 0]), int(coords[i, j, 1])
-                if 0 < px < w - 1 and 0 < py < h - 1:
-                    diff = np.array([hm[py, px + 1] - hm[py, px - 1], hm[py + 1, px] - hm[py - 1, px]])
-                    coords[i, j] += np.sign(diff) * 0.25
         return coords, maxvals
     if method == "dark":
         hms = gaussian_modulation(heatmaps, blur_kernel) if blur_kernel and blur_kernel > 1 else heatmaps

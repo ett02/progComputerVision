@@ -7,8 +7,7 @@ import pytest
 
 from src.dataset import load_annotations
 from src.decoding import decode_heatmaps, hm_to_original
-from src.targets import generate_heatmaps
-from src.transforms import (affine_points, bbox_to_center_scale, flip_joints_order,
+from src.transforms import (affine_points, bbox_to_center_scale, flip_joints_order, generate_heatmaps,
                             get_affine_transform)
 
 IN_W, IN_H = 192, 256
